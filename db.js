@@ -215,6 +215,22 @@ export function getSession(id) {
   return sessions.find(s => s.id === id) || null;
 }
 
+export function saveSession(session) {
+  if (!session || !session.id) return;
+  const sessions = getSessions();
+  const index = sessions.findIndex(s => s.id === session.id);
+  if (index !== -1) {
+    sessions[index] = session;
+  } else {
+    sessions.push(session);
+  }
+  setLocal('sessions', sessions);
+}
+
+export function getQuestionBank(sessionId) {
+  return getQuestionsForSession(sessionId);
+}
+
 export function updateSessionStatus(sessionId, key, value) {
   const sessions = getSessions();
   const index = sessions.findIndex(s => s.id === sessionId);
@@ -223,6 +239,7 @@ export function updateSessionStatus(sessionId, key, value) {
     setLocal('sessions', sessions);
   }
 }
+
 
 // --- QUESTION BANK ---
 export function saveQuestionBank(sessionId, questions) {

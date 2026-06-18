@@ -126,6 +126,7 @@ function logErrorContext(text, err) {
 }
 
 function cleanAndParseJson(text) {
+  window.lastGeminiResponse = text;
   console.log("RAW GEMINI RESPONSE:", text);
   if (!text || typeof text !== 'string') {
     throw new Error('Invalid or empty response received from Gemini.');
@@ -139,17 +140,20 @@ function cleanAndParseJson(text) {
   
   // Step 1: Attempt direct JSON parsing
   try {
-    return JSON.parse(cleaned);
+    const parsed = JSON.parse(cleaned);
+    window.lastParsedQuestions = parsed;
+    return parsed;
   } catch (firstErr) {
     console.warn("Direct parse failed. Error:", firstErr.message);
     logErrorContext(cleaned, firstErr);
     
-    // Step 2: Attempt parsing after sanitizing inside double-quoted string values only
+    // Step-2: Attempt parsing after sanitizing inside double-quoted string values only
     console.log("Attempting string value sanitization...");
     const sanitized = sanitizeJsonText(cleaned);
     try {
       const parsed = JSON.parse(sanitized);
       console.log("Sanitized parse succeeded!");
+      window.lastParsedQuestions = parsed;
       return parsed;
     } catch (secondErr) {
       console.warn("Sanitized parse failed. Error:", secondErr.message);
@@ -161,12 +165,16 @@ function cleanAndParseJson(text) {
       if (extracted && extracted !== cleaned) {
         console.log("Extracted candidate JSON:", extracted);
         try {
-          return JSON.parse(extracted);
+          const parsed = JSON.parse(extracted);
+          window.lastParsedQuestions = parsed;
+          return parsed;
         } catch (thirdErr) {
           console.warn("Extracted parse failed. Trying sanitized extracted...");
           const sanitizedExtracted = sanitizeJsonText(extracted);
           try {
-            return JSON.parse(sanitizedExtracted);
+            const parsed = JSON.parse(sanitizedExtracted);
+            window.lastParsedQuestions = parsed;
+            return parsed;
           } catch (fourthErr) {
             console.error("All parsing attempts failed.");
             logErrorContext(sanitizedExtracted, fourthErr);
@@ -517,3 +525,173 @@ export function getSampleChapterData() {
     questions
   };
 }
+
+// --- V2 QUESTION GENERATION WITH BATCHING, RETRIES, AND ERROR ISOLATION ---
+export async function generateQuestionChunkV2(topicName, type, count, batchNumber = null) {
+  let qInst = '';
+  if (type === 'MCQ') {
+    qInst = 'Each question must be a Multiple Choice Question (MCQ) with exactly 4 options. Options: string array of length 4. correctAnswer: index string of the correct option ("0", "1", "2", or "3").';
+  } else if (type === 'MSQ') {
+    qInst = 'Each question must be a Multiple Select Question (MSQ) where one OR MORE options can be correct. Options: string array of length 4. correctAnswer: JSON array of strings containing the indices of all correct options (e.g. ["0", "2"]).';
+  } else if (type === 'NAT') {
+    qInst = 'Each question must be a Numerical Answer Type (NAT) requiring a specific numeric value. Do not provide options. correctAnswer: plain numeric string representing the exact value (e.g. "15.4" or "42").';
+  } else if (type === 'QQ') {
+    qInst = 'Each question must be a short conceptual MCQ suitable for a 30-second response. Options: string array of length 4. correctAnswer: index string (e.g. "0").';
+  }
+
+  const prompt = `
+    Generate ${count} questions for the topic: "${topicName}".
+    Question Type: ${type}
+    Difficulty level mix: Easy, Medium, Hard.
+    
+    ${qInst}
+
+    You MUST respond with a JSON array of objects, matching this exact schema:
+    [
+      {
+        "type": "${type}",
+        "difficulty": "EASY", // "EASY" | "MEDIUM" | "HARD"
+        "questionText": "Clear, standalone question text...",
+        "options": ["Option A", "Option B", "Option C", "Option D"], // Omit if NAT
+        "correctAnswer": "0", // String index for MCQ/QQ, array ["0","2"] for MSQ, numeric string for NAT
+        "explanation": "Detailed step-by-step reason explaining why this is correct."
+      }
+    ]
+
+    Strict JSON Rules:
+    - Return ONLY JSON.
+    - Do NOT wrap the response in markdown code blocks or code fences.
+    - No explanations before or after the JSON.
+    - No text before the JSON or after the JSON.
+    - Return a valid JSON array only.
+  `;
+
+  const systemMessage = "You are a professional examiner. Create high-quality, exam-standard questions. Return ONLY a valid JSON array matching the requested schema. No markdown wrappers or code fences.";
+
+  try {
+    console.log(`[PIPELINE LOG] 1. Before Gemini request (V2) - topicName: "${topicName}", type: "${type}", count: ${count}, batch: ${batchNumber}`);
+    
+    // Call with isJson = false so we can intercept raw text before cleanAndParseJson
+    const resultText = await callGemini(prompt, false, systemMessage);
+    
+    console.log(`[PIPELINE LOG] 2. After Gemini response (V2) - raw text length: ${resultText ? resultText.length : 0}`);
+    
+    // Save raw response for debugging specific batch
+    window.lastGeminiResponse = resultText;
+    if (batchNumber !== null) {
+      window[`lastGeminiResponseBatch_${type}_${batchNumber}`] = resultText;
+      window[`lastGeminiResponseBatch${batchNumber}`] = resultText;
+    }
+    
+    const parsed = cleanAndParseJson(resultText);
+    const parsedArray = ensureArray(parsed);
+    
+    console.log(`[PIPELINE LOG] 3. After JSON parsing (V2) - generated count: ${parsedArray.length}`);
+    return parsedArray;
+  } catch (err) {
+    console.warn(`[BATCH WARNING] Generation failed for type ${type}, count ${count}, batch ${batchNumber}. Error: ${err.message}`);
+    
+    // Retry fallback: Retry once with count = 3
+    if (count !== 3) {
+      console.log(`[RETRY FALLBACK] Retrying once with count = 3 questions for type ${type}, batch ${batchNumber}...`);
+      try {
+        const retryPrompt = prompt.replace(`Generate ${count} questions`, `Generate 3 questions`);
+        const retryResultText = await callGemini(retryPrompt, false, systemMessage);
+        
+        // Save raw retry response
+        window.lastGeminiResponse = retryResultText;
+        if (batchNumber !== null) {
+          window[`lastGeminiResponseBatch_${type}_${batchNumber}`] = retryResultText;
+          window[`lastGeminiResponseBatch${batchNumber}`] = retryResultText;
+        }
+        
+        const parsed = cleanAndParseJson(retryResultText);
+        const parsedArray = ensureArray(parsed);
+        console.log(`[RETRY SUCCESS] Fallback batch generated ${parsedArray.length} questions successfully.`);
+        return parsedArray;
+      } catch (retryErr) {
+        console.error(`[RETRY FAILED] Fallback retry also failed: ${retryErr.message}`);
+        throw retryErr;
+      }
+    } else {
+      throw err;
+    }
+  }
+}
+
+export async function generatePracticeQuestionsV2(weakTopic, difficulty, count = 10, batchNumber = null) {
+  const prompt = `
+    Generate ${count} custom practice questions for the weak concept: "${weakTopic}".
+    Target Difficulty: ${difficulty} (EASY, MEDIUM, or HARD).
+    
+    Format: Use standard Multiple Choice Questions (MCQ) format with 4 options.
+    
+    You MUST respond with a JSON array of objects, matching this exact schema:
+    [
+      {
+        "type": "MCQ",
+        "difficulty": "${difficulty}",
+        "questionText": "Clear question text on ${weakTopic}...",
+        "options": ["A", "B", "C", "D"],
+        "correctAnswer": "0", // Index of correct option (string "0" to "3")
+        "explanation": "Detailed explanation of the solution."
+      }
+    ]
+
+    Strict JSON Rules:
+    - Return ONLY JSON.
+    - Do NOT wrap the response in markdown code blocks or code fences.
+    - No explanations before or after the JSON.
+    - No text before the JSON or after the JSON.
+    - Return a valid JSON array only.
+  `;
+
+  const systemMessage = `You are a helpful AI tutor. Create ${count} custom practice questions of ${difficulty} difficulty on ${weakTopic}. Return ONLY a valid JSON array. No code fences.`;
+
+  try {
+    console.log(`[PIPELINE LOG] 1. Before Gemini request (Practice V2) - weakTopic: "${weakTopic}", difficulty: "${difficulty}", count: ${count}, batch: ${batchNumber}`);
+    const resultText = await callGemini(prompt, false, systemMessage);
+    
+    console.log(`[PIPELINE LOG] 2. After Gemini response (Practice V2) - raw text length: ${resultText ? resultText.length : 0}`);
+    
+    window.lastGeminiResponse = resultText;
+    if (batchNumber !== null) {
+      window[`lastGeminiResponseBatch_PRACTICE_${batchNumber}`] = resultText;
+      window[`lastGeminiResponseBatch${batchNumber}`] = resultText;
+    }
+    
+    const parsed = cleanAndParseJson(resultText);
+    const parsedArray = ensureArray(parsed);
+    
+    console.log(`[PIPELINE LOG] 3. After JSON parsing (Practice V2) - generated count: ${parsedArray.length}`);
+    return parsedArray;
+  } catch (err) {
+    console.warn(`[BATCH WARNING] Practice generation failed. Error: ${err.message}`);
+    
+    // Retry fallback: Retry once with count = 3
+    if (count !== 3) {
+      console.log(`[RETRY FALLBACK] Retrying once with count = 3 practice questions...`);
+      try {
+        const retryPrompt = prompt.replace(`Generate ${count} custom practice questions`, `Generate 3 custom practice questions`);
+        const retryResultText = await callGemini(retryPrompt, false, systemMessage);
+        
+        window.lastGeminiResponse = retryResultText;
+        if (batchNumber !== null) {
+          window[`lastGeminiResponseBatch_PRACTICE_${batchNumber}`] = retryResultText;
+          window[`lastGeminiResponseBatch${batchNumber}`] = retryResultText;
+        }
+        
+        const parsed = cleanAndParseJson(retryResultText);
+        const parsedArray = ensureArray(parsed);
+        console.log(`[RETRY SUCCESS] Practice fallback generated ${parsedArray.length} questions successfully.`);
+        return parsedArray;
+      } catch (retryErr) {
+        console.error(`[RETRY FAILED] Practice fallback retry also failed: ${retryErr.message}`);
+        throw retryErr;
+      }
+    } else {
+      throw err;
+    }
+  }
+}
+

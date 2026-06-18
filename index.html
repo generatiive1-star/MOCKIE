@@ -339,6 +339,23 @@
       return sessions.find(s => s.id === id) || null;
     };
 
+    window.saveSession = function(session) {
+      if (!session || !session.id) return;
+      const sessions = window.getSessions();
+      const index = sessions.findIndex(s => s.id === session.id);
+      if (index !== -1) {
+        sessions[index] = session;
+      } else {
+        sessions.push(session);
+      }
+      setLocal('sessions', sessions);
+    };
+
+    window.getQuestionBank = function(sessionId) {
+      return window.getQuestionsForSession(sessionId);
+    };
+
+
     window.updateSessionStatus = function(sessionId, key, value) {
       const sessions = window.getSessions();
       const index = sessions.findIndex(s => s.id === sessionId);
@@ -782,6 +799,7 @@
     }
 
     function cleanAndParseJson(text) {
+      window.lastGeminiResponse = text;
       console.log("RAW GEMINI RESPONSE:", text);
       if (!text || typeof text !== 'string') {
         throw new Error('Invalid or empty response received from Gemini.');
@@ -795,7 +813,9 @@
       
       // Step 1: Attempt direct JSON parsing
       try {
-        return JSON.parse(cleaned);
+        const parsed = JSON.parse(cleaned);
+        window.lastParsedQuestions = parsed;
+        return parsed;
       } catch (firstErr) {
         console.warn("Direct parse failed. Error:", firstErr.message);
         logErrorContext(cleaned, firstErr);
@@ -806,6 +826,7 @@
         try {
           const parsed = JSON.parse(sanitized);
           console.log("Sanitized parse succeeded!");
+          window.lastParsedQuestions = parsed;
           return parsed;
         } catch (secondErr) {
           console.warn("Sanitized parse failed. Error:", secondErr.message);
@@ -817,12 +838,16 @@
           if (extracted && extracted !== cleaned) {
             console.log("Extracted candidate JSON:", extracted);
             try {
-              return JSON.parse(extracted);
+              const parsed = JSON.parse(extracted);
+              window.lastParsedQuestions = parsed;
+              return parsed;
             } catch (thirdErr) {
               console.warn("Extracted parse failed. Trying sanitized extracted...");
               const sanitizedExtracted = sanitizeJsonText(extracted);
               try {
-                return JSON.parse(sanitizedExtracted);
+                const parsed = JSON.parse(sanitizedExtracted);
+                window.lastParsedQuestions = parsed;
+                return parsed;
               } catch (fourthErr) {
                 console.error("All parsing attempts failed.");
                 logErrorContext(sanitizedExtracted, fourthErr);
@@ -988,6 +1013,170 @@
       return parsedArray;
     };
 
+    window.generateQuestionChunkV2 = async function(topicName, type, count, batchNumber = null) {
+      let qInst = '';
+      if (type === 'MCQ') {
+        qInst = 'Each question must be a Multiple Choice Question (MCQ) with exactly 4 options. Options: string array of length 4. correctAnswer: index string of the correct option ("0", "1", "2", or "3").';
+      } else if (type === 'MSQ') {
+        qInst = 'Each question must be a Multiple Select Question (MSQ) where one OR MORE options can be correct. Options: string array of length 4. correctAnswer: JSON array of strings containing the indices of all correct options (e.g. ["0", "2"]).';
+      } else if (type === 'NAT') {
+        qInst = 'Each question must be a Numerical Answer Type (NAT) requiring a specific numeric value. Do not provide options. correctAnswer: plain numeric string representing the exact value (e.g. "15.4" or "42").';
+      } else if (type === 'QQ') {
+        qInst = 'Each question must be a short conceptual MCQ suitable for a 30-second response. Options: string array of length 4. correctAnswer: index string (e.g. "0").';
+      }
+
+      const prompt = `
+        Generate ${count} questions for the topic: "${topicName}".
+        Question Type: ${type}
+        Difficulty level mix: Easy, Medium, Hard.
+        
+        ${qInst}
+
+        You MUST respond with a JSON array of objects, matching this exact schema:
+        [
+          {
+            "type": "${type}",
+            "difficulty": "EASY", // "EASY" | "MEDIUM" | "HARD"
+            "questionText": "Clear, standalone question text...",
+            "options": ["Option A", "Option B", "Option C", "Option D"], // Omit if NAT
+            "correctAnswer": "0", // String index for MCQ/QQ, array ["0","2"] for MSQ, numeric string for NAT
+            "explanation": "Detailed step-by-step reason explaining why this is correct."
+          }
+        ]
+
+        Strict JSON Rules:
+        - Return ONLY JSON.
+        - Do NOT wrap the response in markdown code blocks or code fences.
+        - No explanations before or after the JSON.
+        - No text before the JSON or after the JSON.
+        - Return a valid JSON array only.
+      `;
+
+      const systemMessage = "You are a professional examiner. Create high-quality, exam-standard questions. Return ONLY a valid JSON array matching the requested schema. No markdown wrappers or code fences.";
+
+      try {
+        console.log(`[PIPELINE LOG] 1. Before Gemini request (V2) - topicName: "${topicName}", type: "${type}", count: ${count}, batch: ${batchNumber}`);
+        
+        const resultText = await callGemini(prompt, false, systemMessage);
+        
+        console.log(`[PIPELINE LOG] 2. After Gemini response (V2) - raw text length: ${resultText ? resultText.length : 0}`);
+        
+        window.lastGeminiResponse = resultText;
+        if (batchNumber !== null) {
+          window[`lastGeminiResponseBatch_${type}_${batchNumber}`] = resultText;
+          window[`lastGeminiResponseBatch${batchNumber}`] = resultText;
+        }
+        
+        const parsed = cleanAndParseJson(resultText);
+        const parsedArray = ensureArray(parsed);
+        
+        console.log(`[PIPELINE LOG] 3. After JSON parsing (V2) - generated count: ${parsedArray.length}`);
+        return parsedArray;
+      } catch (err) {
+        console.warn(`[BATCH WARNING] Generation failed for type ${type}, count ${count}, batch ${batchNumber}. Error: ${err.message}`);
+        
+        if (count !== 3) {
+          console.log(`[RETRY FALLBACK] Retrying once with count = 3 questions for type ${type}, batch ${batchNumber}...`);
+          try {
+            const retryPrompt = prompt.replace(`Generate ${count} questions`, `Generate 3 questions`);
+            const retryResultText = await callGemini(retryPrompt, false, systemMessage);
+            
+            window.lastGeminiResponse = retryResultText;
+            if (batchNumber !== null) {
+              window[`lastGeminiResponseBatch_${type}_${batchNumber}`] = retryResultText;
+              window[`lastGeminiResponseBatch${batchNumber}`] = retryResultText;
+            }
+            
+            const parsed = cleanAndParseJson(retryResultText);
+            const parsedArray = ensureArray(parsed);
+            console.log(`[RETRY SUCCESS] Fallback batch generated ${parsedArray.length} questions successfully.`);
+            return parsedArray;
+          } catch (retryErr) {
+            console.error(`[RETRY FAILED] Fallback retry also failed: ${retryErr.message}`);
+            throw retryErr;
+          }
+        } else {
+          throw err;
+        }
+      }
+    };
+
+    window.generatePracticeQuestionsV2 = async function(weakTopic, difficulty, count = 10, batchNumber = null) {
+      const prompt = `
+        Generate ${count} custom practice questions for the weak concept: "${weakTopic}".
+        Target Difficulty: ${difficulty} (EASY, MEDIUM, or HARD).
+        
+        Format: Use standard Multiple Choice Questions (MCQ) format with 4 options.
+        
+        You MUST respond with a JSON array of objects, matching this exact schema:
+        [
+          {
+            "type": "MCQ",
+            "difficulty": "${difficulty}",
+            "questionText": "Clear question text on ${weakTopic}...",
+            "options": ["A", "B", "C", "D"],
+            "correctAnswer": "0",
+            "explanation": "Detailed explanation of the solution."
+          }
+        ]
+
+        Strict JSON Rules:
+        - Return ONLY JSON.
+        - Do NOT wrap the response in markdown code blocks or code fences.
+        - No explanations before or after the JSON.
+        - No text before the JSON or after the JSON.
+        - Return a valid JSON array only.
+      `;
+
+      const systemMessage = `You are a helpful AI tutor. Create ${count} custom practice questions of ${difficulty} difficulty on ${weakTopic}. Return ONLY a valid JSON array. No code fences.`;
+
+      try {
+        console.log(`[PIPELINE LOG] 1. Before Gemini request (Practice V2) - weakTopic: "${weakTopic}", difficulty: "${difficulty}", count: ${count}, batch: ${batchNumber}`);
+        const resultText = await callGemini(prompt, false, systemMessage);
+        
+        console.log(`[PIPELINE LOG] 2. After Gemini response (Practice V2) - raw text length: ${resultText ? resultText.length : 0}`);
+        
+        window.lastGeminiResponse = resultText;
+        if (batchNumber !== null) {
+          window[`lastGeminiResponseBatch_PRACTICE_${batchNumber}`] = resultText;
+          window[`lastGeminiResponseBatch${batchNumber}`] = resultText;
+        }
+        
+        const parsed = cleanAndParseJson(resultText);
+        const parsedArray = ensureArray(parsed);
+        
+        console.log(`[PIPELINE LOG] 3. After JSON parsing (Practice V2) - generated count: ${parsedArray.length}`);
+        return parsedArray;
+      } catch (err) {
+        console.warn(`[BATCH WARNING] Practice generation failed. Error: ${err.message}`);
+        
+        if (count !== 3) {
+          console.log(`[RETRY FALLBACK] Retrying once with count = 3 practice questions...`);
+          try {
+            const retryPrompt = prompt.replace(`Generate ${count} custom practice questions`, `Generate 3 custom practice questions`);
+            const retryResultText = await callGemini(retryPrompt, false, systemMessage);
+            
+            window.lastGeminiResponse = retryResultText;
+            if (batchNumber !== null) {
+              window[`lastGeminiResponseBatch_PRACTICE_${batchNumber}`] = retryResultText;
+              window[`lastGeminiResponseBatch${batchNumber}`] = retryResultText;
+            }
+            
+            const parsed = cleanAndParseJson(retryResultText);
+            const parsedArray = ensureArray(parsed);
+            console.log(`[RETRY SUCCESS] Practice fallback generated ${parsedArray.length} questions successfully.`);
+            return parsedArray;
+          } catch (retryErr) {
+            console.error(`[RETRY FAILED] Practice fallback retry also failed: ${retryErr.message}`);
+            throw retryErr;
+          }
+        } else {
+          throw err;
+        }
+      }
+    };
+
+
     // --- STATIC FALLBACK SETUP ---
     window.getSampleChapterData = function() {
       const fileHash = "sample_hash_bst_101";
@@ -1099,6 +1288,8 @@
 
     // Expose React hooks
     const { useState, useEffect, useRef } = React;
+    const USE_BATCH_GENERATION = true;
+
 
     // --- React Error Boundary Implementation ---
     class ErrorBoundary extends React.Component {
@@ -1686,6 +1877,17 @@
       );
     }
 
+    // Helper to validate questions structure as per Phase 3 requirements
+    function validateQuestion(q) {
+      if (!q) return false;
+      if (!q.type) { console.warn("Skipping question: missing 'type'", q); return false; }
+      if (!q.difficulty) { console.warn("Skipping question: missing 'difficulty'", q); return false; }
+      if (!q.questionText) { console.warn("Skipping question: missing 'questionText'", q); return false; }
+      if (q.type !== 'NAT' && !Array.isArray(q.options)) { console.warn("Skipping question: missing or invalid 'options' for non-NAT type", q); return false; }
+      if (q.correctAnswer === undefined || q.correctAnswer === null || q.correctAnswer === '') { console.warn("Skipping question: missing 'correctAnswer'", q); return false; }
+      return true;
+    }
+
     // --- CREATE SESSION MODAL ---
     function CreateSessionModal({ onClose, onSuccess }) {
       const [name, setName] = useState('');
@@ -1749,22 +1951,99 @@
             recommendations
           );
 
-          setLog("Generating MCQ Question bank chunk (50 questions)...");
-          const mcqResult = await window.generateQuestionChunk(topic, 'MCQ', 50);
-          
-          setLog("Generating MSQ Question bank chunk (50 questions)...");
-          const msqResult = await window.generateQuestionChunk(topic, 'MSQ', 50);
-          
-          setLog("Generating NAT Question bank chunk (50 questions)...");
-          const natResult = await window.generateQuestionChunk(topic, 'NAT', 50);
-          
-          setLog("Generating Quick Quiz Question bank chunk (20 questions)...");
-          const qqResult = await window.generateQuestionChunk(topic, 'QQ', 20);
+          // Generate Questions
+          let allQuestions = [];
+          if (USE_BATCH_GENERATION) {
+            let failedBatches = 0;
+            let batchIndex = 1;
 
-          const allQuestions = [...mcqResult, ...msqResult, ...natResult, ...qqResult];
-          console.log(`[PIPELINE LOG] 4. Before saveQuestionBank - sessionId: ${newSess.id}, questions count: ${allQuestions.length}`);
-          window.saveQuestionBank(newSess.id, allQuestions);
-          console.log(`[PIPELINE LOG] 5. After saveQuestionBank (caller) - localStorage keys:`, Object.keys(localStorage));
+            // MCQ: 5 batches × 10 questions
+            for (let b = 1; b <= 5; b++) {
+              try {
+                setLog(`Generating MCQ Batch ${b}/5`);
+                const batchQuestions = await window.generateQuestionChunkV2(topic, 'MCQ', 10, batchIndex++);
+                const valid = batchQuestions.filter(q => validateQuestion(q));
+                allQuestions = allQuestions.concat(valid);
+                window.saveQuestionBank(newSess.id, allQuestions);
+                console.log("[BATCH]", b);
+                console.log("[QUESTION COUNT]", valid.length);
+              } catch (err) {
+                failedBatches++;
+                console.error(`[BATCH ERROR] MCQ Batch ${b} failed:`, err);
+              }
+            }
+
+            // MSQ: 4 batches × 5 questions
+            for (let b = 1; b <= 4; b++) {
+              try {
+                setLog(`Generating MSQ Batch ${b}/4`);
+                const batchQuestions = await window.generateQuestionChunkV2(topic, 'MSQ', 5, batchIndex++);
+                const valid = batchQuestions.filter(q => validateQuestion(q));
+                allQuestions = allQuestions.concat(valid);
+                window.saveQuestionBank(newSess.id, allQuestions);
+                console.log("[BATCH]", b);
+                console.log("[QUESTION COUNT]", valid.length);
+              } catch (err) {
+                failedBatches++;
+                console.error(`[BATCH ERROR] MSQ Batch ${b} failed:`, err);
+              }
+            }
+
+            // NAT: 4 batches × 5 questions
+            for (let b = 1; b <= 4; b++) {
+              try {
+                setLog(`Generating NAT Batch ${b}/4`);
+                const batchQuestions = await window.generateQuestionChunkV2(topic, 'NAT', 5, batchIndex++);
+                const valid = batchQuestions.filter(q => validateQuestion(q));
+                allQuestions = allQuestions.concat(valid);
+                window.saveQuestionBank(newSess.id, allQuestions);
+                console.log("[BATCH]", b);
+                console.log("[QUESTION COUNT]", valid.length);
+              } catch (err) {
+                failedBatches++;
+                console.error(`[BATCH ERROR] NAT Batch ${b} failed:`, err);
+              }
+            }
+
+            // QQ: 2 batches × 5 questions
+            for (let b = 1; b <= 2; b++) {
+              try {
+                setLog(`Generating QQ Batch ${b}/2`);
+                const batchQuestions = await window.generateQuestionChunkV2(topic, 'QQ', 5, batchIndex++);
+                const valid = batchQuestions.filter(q => validateQuestion(q));
+                allQuestions = allQuestions.concat(valid);
+                window.saveQuestionBank(newSess.id, allQuestions);
+                console.log("[BATCH]", b);
+                console.log("[QUESTION COUNT]", valid.length);
+              } catch (err) {
+                failedBatches++;
+                console.error(`[BATCH ERROR] QQ Batch ${b} failed:`, err);
+              }
+            }
+
+            console.log("Generated:", allQuestions.length, "Failed Batches:", failedBatches);
+
+            if (allQuestions.length < 10) {
+              throw new Error("Question generation incomplete");
+            }
+          } else {
+            setLog("Generating MCQ Question bank chunk (50 questions)...");
+            const mcqResult = await window.generateQuestionChunk(topic, 'MCQ', 50);
+            
+            setLog("Generating MSQ Question bank chunk (50 questions)...");
+            const msqResult = await window.generateQuestionChunk(topic, 'MSQ', 50);
+            
+            setLog("Generating NAT Question bank chunk (50 questions)...");
+            const natResult = await window.generateQuestionChunk(topic, 'NAT', 50);
+            
+            setLog("Generating Quick Quiz Question bank chunk (20 questions)...");
+            const qqResult = await window.generateQuestionChunk(topic, 'QQ', 20);
+
+            allQuestions = [...mcqResult, ...msqResult, ...natResult, ...qqResult];
+            console.log(`[PIPELINE LOG] 4. Before saveQuestionBank - sessionId: ${newSess.id}, questions count: ${allQuestions.length}`);
+            window.saveQuestionBank(newSess.id, allQuestions);
+            console.log(`[PIPELINE LOG] 5. After saveQuestionBank (caller) - localStorage keys:`, Object.keys(localStorage));
+          }
 
           setLog("Session Mastery setup complete!");
           onSuccess();
@@ -2259,8 +2538,16 @@
           const globalWeak = window.getGlobalWeakTopics();
           const topic = globalWeak[0] || 'AVL Trees';
           setPracticeTopic(topic);
-          const qData = await window.generatePracticeQuestions(topic, 'MEDIUM', 10);
-          setQuestions(qData.map((q, idx) => ({ ...q, id: `prac_${idx}` })));
+          
+          const qData = USE_BATCH_GENERATION 
+            ? await window.generatePracticeQuestionsV2(topic, 'MEDIUM', 10, 1)
+            : await window.generatePracticeQuestions(topic, 'MEDIUM', 10);
+            
+          const validQData = qData.filter(q => validateQuestion(q));
+          if (validQData.length < 3) {
+            throw new Error("Failed to generate sufficient practice questions.");
+          }
+          setQuestions(validQData.map((q, idx) => ({ ...q, id: `prac_${idx}` })));
           setTimeLeft(15 * 60); 
           setVisited([0]);
         } catch (e) {

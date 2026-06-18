@@ -1,7 +1,6 @@
 // MOCKIE - Core React Interface Layer (app.js)
 // NOTE: For local execution without CORS blocks, this code is inlined inside index.html.
 import { 
-
   getCurrentUser, 
   signupUser, 
   loginUser, 
@@ -11,6 +10,8 @@ import {
   getSessions, 
   createSession, 
   getSession, 
+  saveSession,
+  getQuestionBank,
   updateSessionStatus, 
   saveQuestionBank, 
   getQuestionsForSession, 
@@ -33,9 +34,14 @@ import {
   verifyApiKey, 
   analyzeStudyMaterial, 
   generateQuestionChunk, 
+  generateQuestionChunkV2,
   generatePracticeQuestions, 
+  generatePracticeQuestionsV2,
   getSampleChapterData 
 } from './gemini.js';
+
+const USE_BATCH_GENERATION = true;
+
 
 // Temporary global debugging helper to meet approved debugging plan requirements
 function logDebugInfo(locationName, extra = {}) {
@@ -814,6 +820,17 @@ function DashboardView({ user, onOpenSession, onOpenWeakPractice }) {
   );
 }
 
+// Helper to validate questions structure as per Phase 3 requirements
+function validateQuestion(q) {
+  if (!q) return false;
+  if (!q.type) { console.warn("Skipping question: missing 'type'", q); return false; }
+  if (!q.difficulty) { console.warn("Skipping question: missing 'difficulty'", q); return false; }
+  if (!q.questionText) { console.warn("Skipping question: missing 'questionText'", q); return false; }
+  if (q.type !== 'NAT' && !Array.isArray(q.options)) { console.warn("Skipping question: missing or invalid 'options' for non-NAT type", q); return false; }
+  if (q.correctAnswer === undefined || q.correctAnswer === null || q.correctAnswer === '') { console.warn("Skipping question: missing 'correctAnswer'", q); return false; }
+  return true;
+}
+
 // --- STUDY SESSION CREATION MODAL ---
 function CreateSessionModal({ onClose, onSuccess }) {
   const [name, setName] = useState('');
@@ -883,22 +900,98 @@ function CreateSessionModal({ onClose, onSuccess }) {
       );
 
       // Generate Questions
-      setLog("Generating MCQ Question bank chunk (50 questions)...");
-      const mcqResult = await generateQuestionChunk(topic, 'MCQ', 50);
-      
-      setLog("Generating MSQ Question bank chunk (50 questions)...");
-      const msqResult = await generateQuestionChunk(topic, 'MSQ', 50);
-      
-      setLog("Generating NAT Question bank chunk (50 questions)...");
-      const natResult = await generateQuestionChunk(topic, 'NAT', 50);
-      
-      setLog("Generating Quick Quiz Question bank chunk (20 questions)...");
-      const qqResult = await generateQuestionChunk(topic, 'QQ', 20);
+      let allQuestions = [];
+      if (USE_BATCH_GENERATION) {
+        let failedBatches = 0;
+        let batchIndex = 1;
 
-      const allQuestions = [...mcqResult, ...msqResult, ...natResult, ...qqResult];
-      console.log(`[PIPELINE LOG] 4. Before saveQuestionBank - sessionId: ${newSess.id}, questions count: ${allQuestions.length}`);
-      saveQuestionBank(newSess.id, allQuestions);
-      console.log(`[PIPELINE LOG] 5. After saveQuestionBank (caller) - localStorage keys:`, Object.keys(localStorage));
+        // MCQ: 5 batches × 10 questions
+        for (let b = 1; b <= 5; b++) {
+          try {
+            setLog(`Generating MCQ Batch ${b}/5`);
+            const batchQuestions = await generateQuestionChunkV2(topic, 'MCQ', 10, batchIndex++);
+            const valid = batchQuestions.filter(q => validateQuestion(q));
+            allQuestions = allQuestions.concat(valid);
+            saveQuestionBank(newSess.id, allQuestions);
+            console.log("[BATCH]", b);
+            console.log("[QUESTION COUNT]", valid.length);
+          } catch (err) {
+            failedBatches++;
+            console.error(`[BATCH ERROR] MCQ Batch ${b} failed:`, err);
+          }
+        }
+
+        // MSQ: 4 batches × 5 questions
+        for (let b = 1; b <= 4; b++) {
+          try {
+            setLog(`Generating MSQ Batch ${b}/4`);
+            const batchQuestions = await generateQuestionChunkV2(topic, 'MSQ', 5, batchIndex++);
+            const valid = batchQuestions.filter(q => validateQuestion(q));
+            allQuestions = allQuestions.concat(valid);
+            saveQuestionBank(newSess.id, allQuestions);
+            console.log("[BATCH]", b);
+            console.log("[QUESTION COUNT]", valid.length);
+          } catch (err) {
+            failedBatches++;
+            console.error(`[BATCH ERROR] MSQ Batch ${b} failed:`, err);
+          }
+        }
+
+        // NAT: 4 batches × 5 questions
+        for (let b = 1; b <= 4; b++) {
+          try {
+            setLog(`Generating NAT Batch ${b}/4`);
+            const batchQuestions = await generateQuestionChunkV2(topic, 'NAT', 5, batchIndex++);
+            const valid = batchQuestions.filter(q => validateQuestion(q));
+            allQuestions = allQuestions.concat(valid);
+            saveQuestionBank(newSess.id, allQuestions);
+            console.log("[BATCH]", b);
+            console.log("[QUESTION COUNT]", valid.length);
+          } catch (err) {
+            failedBatches++;
+            console.error(`[BATCH ERROR] NAT Batch ${b} failed:`, err);
+          }
+        }
+
+        // QQ: 2 batches × 5 questions
+        for (let b = 1; b <= 2; b++) {
+          try {
+            setLog(`Generating QQ Batch ${b}/2`);
+            const batchQuestions = await generateQuestionChunkV2(topic, 'QQ', 5, batchIndex++);
+            const valid = batchQuestions.filter(q => validateQuestion(q));
+            allQuestions = allQuestions.concat(valid);
+            saveQuestionBank(newSess.id, allQuestions);
+            console.log("[BATCH]", b);
+            console.log("[QUESTION COUNT]", valid.length);
+          } catch (err) {
+            failedBatches++;
+            console.error(`[BATCH ERROR] QQ Batch ${b} failed:`, err);
+          }
+        }
+
+        console.log("Generated:", allQuestions.length, "Failed Batches:", failedBatches);
+
+        if (allQuestions.length < 10) {
+          throw new Error("Question generation incomplete");
+        }
+      } else {
+        setLog("Generating MCQ Question bank chunk (50 questions)...");
+        const mcqResult = await generateQuestionChunk(topic, 'MCQ', 50);
+        
+        setLog("Generating MSQ Question bank chunk (50 questions)...");
+        const msqResult = await generateQuestionChunk(topic, 'MSQ', 50);
+        
+        setLog("Generating NAT Question bank chunk (50 questions)...");
+        const natResult = await generateQuestionChunk(topic, 'NAT', 50);
+        
+        setLog("Generating Quick Quiz Question bank chunk (20 questions)...");
+        const qqResult = await generateQuestionChunk(topic, 'QQ', 20);
+
+        allQuestions = [...mcqResult, ...msqResult, ...natResult, ...qqResult];
+        console.log(`[PIPELINE LOG] 4. Before saveQuestionBank - sessionId: ${newSess.id}, questions count: ${allQuestions.length}`);
+        saveQuestionBank(newSess.id, allQuestions);
+        console.log(`[PIPELINE LOG] 5. After saveQuestionBank (caller) - localStorage keys:`, Object.keys(localStorage));
+      }
 
       setLog("Session Mastery setup complete!");
       onSuccess();
@@ -1564,14 +1657,19 @@ function TestArenaView({ sessionId, level, qqMode, onComplete, onBackToSession }
   const loadPracticeQuestions = async () => {
     setLoading(true);
     try {
-      // Generate 10 custom questions from Gemini on a weak topic
-      // Pull topic from setting or state
       const globalWeak = getGlobalWeakTopics();
       const topic = globalWeak[0] || 'AVL Trees';
       setPracticeTopic(topic);
       
-      const qData = await generatePracticeQuestions(topic, 'MEDIUM', 10);
-      setQuestions(qData.map((q, idx) => ({ ...q, id: `prac_${idx}` })));
+      const qData = USE_BATCH_GENERATION 
+        ? await generatePracticeQuestionsV2(topic, 'MEDIUM', 10, 1)
+        : await generatePracticeQuestions(topic, 'MEDIUM', 10);
+      
+      const validQData = qData.filter(q => validateQuestion(q));
+      if (validQData.length < 3) {
+        throw new Error("Failed to generate sufficient practice questions.");
+      }
+      setQuestions(validQData.map((q, idx) => ({ ...q, id: `prac_${idx}` })));
       setTimeLeft(15 * 60); // 15 minutes practice
       setVisited([0]);
     } catch (e) {
